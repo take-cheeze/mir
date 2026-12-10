@@ -193,6 +193,7 @@ static void generate_icode (MIR_context_t ctx, MIR_item_t func_item) {
     MIR_op_t *ops = insn->ops;
 
     insn->data = (void *) VARR_LENGTH (MIR_val_t, code_varr);
+    if (MIR_mark_insn_p (insn)) continue; /* no code */
     switch (code) {
     case MIR_MOV: /* loads, imm moves */
       if (ops[0].mode == MIR_OP_MEM) {

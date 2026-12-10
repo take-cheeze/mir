@@ -1574,7 +1574,9 @@ void MIR_finish_func (MIR_context_t ctx) {
     code = insn->code;
     if (code == MIR_RET) ret_p = TRUE;
     if (code == MIR_JRET) jret_p = TRUE;
-    if (code == MIR_PHI || code == MIR_USE) {
+    if (MIR_mark_insn_p (insn)) {
+      continue;
+    } else if (code == MIR_PHI || code == MIR_USE) {
       curr_func = NULL;
       MIR_get_error_func (ctx) (MIR_vararg_func_error, "use or phi can be used only internally");
     } else if (!curr_func->vararg_p && code == MIR_VA_START) {
@@ -2225,6 +2227,16 @@ static MIR_insn_t create_insn (MIR_context_t ctx, size_t nops, MIR_insn_code_t c
   insn->code = code;
   insn->data = NULL;
   return insn;
+}
+
+MIR_insn_t MIR_new_mark_insn (MIR_context_t ctx, uint64_t id) {
+  MIR_op_t op = MIR_new_uint_op (ctx, id);
+  return MIR_new_insn_arr (ctx, MIR_USE, 1, &op);
+}
+
+int MIR_mark_insn_p (MIR_insn_t insn) {
+  return insn->code == MIR_USE && insn->nops == 1
+         && (insn->ops[0].mode == MIR_OP_INT || insn->ops[0].mode == MIR_OP_UINT);
 }
 
 static MIR_insn_t new_insn1 (MIR_context_t ctx, MIR_insn_code_t code) {

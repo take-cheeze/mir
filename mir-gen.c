@@ -2953,6 +2953,7 @@ static void transform_addrs (gen_ctx_t gen_ctx) {
           print_bb_insn (gen_ctx, insn->data, TRUE);
         });
         ssa_delete_insn (gen_ctx, insn);
+      } else if (MIR_mark_insn_p (insn)) { /* no vars */
       } else if (insn->code == MIR_USE) {
         int change_p = FALSE;
         /* we keep conventional SSA -- do nothing */
@@ -3826,7 +3827,7 @@ static int fixed_place_insn_p (MIR_insn_t insn) {
           || insn->code == MIR_LABEL || MIR_call_code_p (insn->code) || insn->code == MIR_ALLOCA
           || insn->code == MIR_BSTART || insn->code == MIR_BEND || insn->code == MIR_VA_START
           || insn->code == MIR_VA_ARG || insn->code == MIR_VA_BLOCK_ARG
-          || insn->code == MIR_VA_END);
+          || insn->code == MIR_VA_END || MIR_mark_insn_p (insn));
 }
 
 static int gvn_insn_p (MIR_insn_t insn) { return !fixed_place_insn_p (insn); }
@@ -9821,6 +9822,8 @@ void MIR_gen_init (MIR_context_t ctx) {
   gen_ctx->code_frame.nrels = gen_ctx->code_frame.rels_cap = 0;
   gen_ctx->code_frame.reloc_ok_p = FALSE;
   gen_ctx->relocatable_p = FALSE;
+  gen_ctx->code_frame.marks = NULL;
+  gen_ctx->code_frame.nmarks = gen_ctx->code_frame.marks_cap = 0;
   optimize_level = 2;
   gen_ctx->target_ctx = NULL;
   gen_ctx->data_flow_ctx = NULL;
@@ -9888,6 +9891,7 @@ void MIR_gen_finish (MIR_context_t ctx) {
   }
   free (gen_ctx->code_frame.calls);
   free (gen_ctx->code_frame.rels);
+  free (gen_ctx->code_frame.marks);
   finish_data_flow (gen_ctx);
   finish_ssa (gen_ctx);
   finish_gvn (gen_ctx);
