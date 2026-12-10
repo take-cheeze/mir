@@ -245,6 +245,9 @@ struct gen_ctx {
   size_t func_stack_slots_num;
   VARR (target_bb_version_t) * target_succ_bb_versions;
   VARR (void_ptr_t) * succ_bb_addrs;
+  MIR_gen_code_hook_t code_hook; /* MIR_gen_set_code_hook */
+  void *code_hook_data;
+  MIR_gen_frame_t code_frame;
   void *bb_wrapper;                /* to jump to lazy basic block generation */
   VARR (spot_attr_t) * spot2attr;  /* map: spot number -> spot_attr */
   VARR (spot_attr_t) * spot_attrs; /* spot attrs wit only non-zero properies */
@@ -9562,6 +9565,9 @@ static void *generate_func_code (MIR_context_t ctx, MIR_item_t func_item, int ma
     code = target_translate (gen_ctx, &code_len);
     machine_code = func_item->u.func->call_addr = _MIR_publish_code (ctx, code, code_len);
     target_rebase (gen_ctx, func_item->u.func->call_addr);
+    if (gen_ctx->code_hook != NULL)
+      gen_ctx->code_hook (ctx, func_item, machine_code, code_len, &gen_ctx->code_frame,
+                          gen_ctx->code_hook_data);
 #if MIR_GEN_CALL_TRACE
     func_item->u.func->call_addr = _MIR_get_wrapper (ctx, func_item, print_and_execute_wrapper);
 #endif
@@ -9613,6 +9619,16 @@ void MIR_gen_set_debug_level (MIR_context_t ctx, int level) {
   }
   debug_level = level;
 #endif
+}
+
+void MIR_gen_set_code_hook (MIR_context_t ctx, MIR_gen_code_hook_t hook, void *data) {
+  gen_ctx_t gen_ctx = *gen_ctx_loc (ctx);
+  if (gen_ctx == NULL) {
+    fprintf (stderr, "Calling MIR_gen_set_code_hook before MIR_gen_init -- good bye\n");
+    exit (1);
+  }
+  gen_ctx->code_hook = hook;
+  gen_ctx->code_hook_data = data;
 }
 
 void MIR_gen_set_optimize_level (MIR_context_t ctx, unsigned int level) {
@@ -9734,6 +9750,10 @@ void MIR_gen_init (MIR_context_t ctx) {
   if (gen_ctx == NULL) util_error (gen_ctx, "no memory");
 
   gen_ctx->ctx = ctx;
+  gen_ctx->code_hook = NULL;
+  gen_ctx->code_hook_data = NULL;
+  gen_ctx->code_frame.calls = NULL;
+  gen_ctx->code_frame.ncalls = gen_ctx->code_frame.calls_cap = 0;
   optimize_level = 2;
   gen_ctx->target_ctx = NULL;
   gen_ctx->data_flow_ctx = NULL;
@@ -9799,6 +9819,7 @@ void MIR_gen_finish (MIR_context_t ctx) {
     fprintf (stderr, "Calling MIR_gen_finish before MIR_gen_init -- good bye\n");
     exit (1);
   }
+  free (gen_ctx->code_frame.calls);
   finish_data_flow (gen_ctx);
   finish_ssa (gen_ctx);
   finish_gvn (gen_ctx);

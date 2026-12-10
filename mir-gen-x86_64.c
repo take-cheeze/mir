@@ -706,7 +706,7 @@ static void target_machinize (gen_ctx_t gen_ctx) {
   func = curr_func_item->u.func;
   block_arg_func_p = FALSE;
   start_sp_from_bp_offset = 8;
-  keep_fp_p = func->vararg_p;
+  keep_fp_p = func->vararg_p || gen_ctx->code_hook != NULL;
   for (i = 0; i < func->nargs; i++) {
     /* Argument extensions is already done in simplify */
     /* Prologue: generate arg_var = hard_reg|stack mem|stack addr ... */
@@ -1171,6 +1171,8 @@ static void target_make_prolog_epilog (gen_ctx_t gen_ctx, bitmap_t used_hard_reg
 
   assert (curr_func_item->item_type == MIR_func_item);
   func = curr_func_item->u.func;
+  gen_ctx->code_frame.fp_p = FALSE;
+  gen_ctx->code_frame.nsaved = 0;
   for (i = saved_hard_regs_size = 0; i <= R15_HARD_REG; i++)
     if (!target_call_used_hard_reg_p ((MIR_reg_t) i, MIR_T_UNDEF)
         && bitmap_bit_p (used_hard_regs, i))
@@ -1186,6 +1188,7 @@ static void target_make_prolog_epilog (gen_ctx_t gen_ctx, bitmap_t used_hard_reg
     return;
   anchor = DLIST_HEAD (MIR_insn_t, func->insns);
   sp_reg_op = _MIR_new_var_op (ctx, SP_HARD_REG);
+  gen_ctx->code_frame.fp_p = keep_fp_p;
   if (keep_fp_p) {
     fp_reg_op = _MIR_new_var_op (ctx, FP_HARD_REG);
 #ifdef MIR_NO_RED_ZONE_ABI
@@ -1279,6 +1282,10 @@ static void target_make_prolog_epilog (gen_ctx_t gen_ctx, bitmap_t used_hard_reg
                         _MIR_new_var_mem_op (ctx, MIR_T_I64, offset, base_reg, MIR_NON_VAR, 1),
                         _MIR_new_var_op (ctx, (MIR_reg_t) i));
       gen_add_insn_before (gen_ctx, anchor, new_insn); /* disp(bp|sp) = saved hard reg */
+      if (gen_ctx->code_frame.nsaved < 16) {
+        gen_ctx->code_frame.saved_reg[gen_ctx->code_frame.nsaved] = (int) i;
+        gen_ctx->code_frame.saved_off[gen_ctx->code_frame.nsaved++] = offset;
+      }
       offset += 8;
     }
   /* Epilogue: */
@@ -2931,6 +2938,7 @@ static uint8_t *target_translate (gen_ctx_t gen_ctx, size_t *len) {
   gen_assert (curr_func_item->item_type == MIR_func_item);
   translate_init (gen_ctx);
   curr_size = 0;
+  gen_ctx->code_frame.ncalls = 0;
   VARR_TRUNC (int, insn_pattern_indexes, 0);
   for (insn = DLIST_HEAD (MIR_insn_t, curr_func_item->u.func->insns); insn != NULL;
        insn = DLIST_NEXT (MIR_insn_t, insn)) {
@@ -2964,10 +2972,22 @@ static uint8_t *target_translate (gen_ctx_t gen_ctx, size_t *len) {
       if (MIR_branch_code_p (insn->code)) /* possible replacement change */
         ind = find_insn_pattern (gen_ctx, insn, NULL);
       gen_assert (ind >= 0);
+      size_t call_start = VARR_LENGTH (uint8_t, result_code);
 #ifndef NDEBUG
       size_t len_before = VARR_LENGTH (uint8_t, result_code);
 #endif
       out_insn (gen_ctx, insn, patterns[ind].replacement, NULL);
+      if (gen_ctx->code_hook != NULL && MIR_call_code_p (insn->code) && insn->ops[0].mode == MIR_OP_REF) {
+        MIR_gen_frame_t *fr = &gen_ctx->code_frame;
+        if (fr->ncalls == fr->calls_cap) {
+          fr->calls_cap = fr->calls_cap * 2 + 16;
+          fr->calls = realloc (fr->calls, fr->calls_cap * sizeof (MIR_gen_call_t));
+          if (fr->calls == NULL) util_error (gen_ctx, "no memory");
+        }
+        fr->calls[fr->ncalls].proto = insn->ops[0].u.ref;
+        fr->calls[fr->ncalls].start = call_start;
+        fr->calls[fr->ncalls++].end = VARR_LENGTH (uint8_t, result_code);
+      }
 #ifndef NDEBUG
       size_t insn_len = VARR_LENGTH (uint8_t, result_code) - len_before;
       if (insn_len > (size_t) patterns[ind].max_insn_size && insn->code != MIR_SWITCH) {
