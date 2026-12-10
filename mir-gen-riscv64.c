@@ -752,6 +752,7 @@ DEF_VARR (const_ref_t);
 struct target_ctx {
   unsigned char alloca_p, block_arg_func_p, leaf_p, add_nops;
   uint32_t non_vararg_int_args_num;
+  size_t non_vararg_mem_size; /* stack bytes taken by named args */
   size_t small_aggregate_save_area;
   MIR_insn_t temp_jump;
   const char *temp_jump_replacement;
@@ -769,6 +770,7 @@ struct target_ctx {
 #define leaf_p gen_ctx->target_ctx->leaf_p
 #define add_nops gen_ctx->target_ctx->add_nops
 #define non_vararg_int_args_num gen_ctx->target_ctx->non_vararg_int_args_num
+#define non_vararg_mem_size gen_ctx->target_ctx->non_vararg_mem_size
 #define small_aggregate_save_area gen_ctx->target_ctx->small_aggregate_save_area
 #define temp_jump gen_ctx->target_ctx->temp_jump
 #define temp_jump_replacement gen_ctx->target_ctx->temp_jump_replacement
@@ -899,6 +901,7 @@ static void target_machinize (gen_ctx_t gen_ctx) {
     }
   }
   non_vararg_int_args_num = int_arg_num;
+  non_vararg_mem_size = mem_size;
   alloca_p = FALSE;
   leaf_p = TRUE;
   for (insn = DLIST_HEAD (MIR_insn_t, func->insns); insn != NULL; insn = next_insn) {
@@ -1026,12 +1029,16 @@ static void target_machinize (gen_ctx_t gen_ctx) {
       /* __stack: prev_sp = mem64[fp + 16] */
       gen_mov (gen_ctx, insn, MIR_MOV, prev_sp_op,
                _MIR_new_var_mem_op (ctx, MIR_T_I64, 16, FP_HARD_REG, MIR_NON_VAR, 1));
-      if (non_vararg_int_args_num != 8)
+      /* Varargs start right after the named args: in the int reg save area just below
+         prev sp when the named args left some of a0-a7 free, otherwise after the named
+         args passed on the stack.  */
+      int64_t va_off = non_vararg_int_args_num < 8
+                         ? ((int64_t) non_vararg_int_args_num - 8) * 8
+                         : (int64_t) non_vararg_mem_size;
+      if (va_off != 0)
         gen_add_insn_before (gen_ctx, insn,
                              MIR_new_insn (ctx, MIR_ADD, prev_sp_op, prev_sp_op,
-                                           MIR_new_int_op (ctx,
-                                                           ((uint64_t) non_vararg_int_args_num - 8)
-                                                             * 8)));
+                                           MIR_new_int_op (ctx, va_off)));
       gen_mov (gen_ctx, insn, MIR_MOV,
                _MIR_new_var_mem_op (ctx, MIR_T_I64, 0, va_reg, MIR_NON_VAR, 1), prev_sp_op);
       gen_delete_insn (gen_ctx, insn);
