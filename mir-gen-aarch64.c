@@ -1099,6 +1099,9 @@ static void target_make_prolog_epilog (gen_ctx_t gen_ctx, bitmap_t used_hard_reg
 
   assert (curr_func_item->item_type == MIR_func_item);
   func = curr_func_item->u.func;
+  gen_ctx->code_frame.fp_p = FALSE;
+  gen_ctx->code_frame.cfa_off = 0;
+  gen_ctx->code_frame.nsaved = 0;
   for (i = saved_iregs_num = saved_fregs_num = 0; i <= MAX_HARD_REG; i++)
     if (!target_call_used_hard_reg_p (i, MIR_T_UNDEF) && bitmap_bit_p (used_hard_regs, i)) {
       if (i < V0_HARD_REG)
@@ -1161,6 +1164,17 @@ static void target_make_prolog_epilog (gen_ctx_t gen_ctx, bitmap_t used_hard_reg
            _MIR_new_var_mem_op (ctx, MIR_T_I64, 0, SP_HARD_REG, MIR_NON_VAR, 1),
            _MIR_new_var_op (ctx, FP_HARD_REG));             /* mem[sp] = fp */
   gen_mov (gen_ctx, anchor, MIR_MOV, fp_reg_op, sp_reg_op); /* fp = sp */
+  /* for the code hook: CFA = fp + frame_size, fp at 0 and lr at 8 from fp */
+  gen_ctx->code_frame.fp_p = TRUE;
+  gen_ctx->code_frame.cfa_off = (long long) frame_size;
+  gen_ctx->code_frame.saved_reg[0] = FP_HARD_REG;
+  gen_ctx->code_frame.saved_off[0] = 0;
+  gen_ctx->code_frame.nsaved = 1;
+  if (!func->jret_p) {
+    gen_ctx->code_frame.saved_reg[1] = LINK_HARD_REG;
+    gen_ctx->code_frame.saved_off[1] = 8;
+    gen_ctx->code_frame.nsaved = 2;
+  }
 #if !defined(__APPLE__)
   if (func->vararg_p) {  // ??? saving only regs corresponding to ...
     MIR_reg_t base = SP_HARD_REG;
@@ -1199,9 +1213,17 @@ static void target_make_prolog_epilog (gen_ctx_t gen_ctx, bitmap_t used_hard_reg
         gen_mov (gen_ctx, anchor, MIR_MOV,
                  new_hard_reg_mem_op (gen_ctx, anchor, MIR_T_I64, offset, FP_HARD_REG),
                  _MIR_new_var_op (ctx, i));
+        if (gen_ctx->code_frame.nsaved < 32) {
+          gen_ctx->code_frame.saved_reg[gen_ctx->code_frame.nsaved] = (int) i;
+          gen_ctx->code_frame.saved_off[gen_ctx->code_frame.nsaved++] = (long long) offset;
+        }
         offset += 8;
       } else {
         if (offset % 16 != 0) offset = (offset + 15) / 16 * 16;
+        if (gen_ctx->code_frame.nsaved < 32) {
+          gen_ctx->code_frame.saved_reg[gen_ctx->code_frame.nsaved] = (int) i;
+          gen_ctx->code_frame.saved_off[gen_ctx->code_frame.nsaved++] = (long long) offset;
+        }
         new_insn = gen_mov (gen_ctx, anchor, MIR_LDMOV,
                             new_hard_reg_mem_op (gen_ctx, anchor, MIR_T_LD, offset, FP_HARD_REG),
                             _MIR_new_var_op (ctx, i));
@@ -1915,6 +1937,21 @@ struct imm {
   int v, shift;
 };
 
+static void push_reloc (gen_ctx_t gen_ctx, MIR_gen_reloc_kind_t kind, size_t offset,
+                        MIR_item_t item, int64_t addend) {
+  MIR_gen_frame_t *fr = &gen_ctx->code_frame;
+  if (fr->nrels == fr->rels_cap) {
+    fr->rels_cap = fr->rels_cap * 2 + 16;
+    fr->rels = realloc (fr->rels, fr->rels_cap * sizeof (MIR_gen_reloc_t));
+    if (fr->rels == NULL) util_error (gen_ctx, "no memory");
+  }
+  fr->rels[fr->nrels].kind = kind;
+  fr->rels[fr->nrels].offset = offset;
+  fr->rels[fr->nrels].slot = 0;
+  fr->rels[fr->nrels].item = item;
+  fr->rels[fr->nrels++].addend = addend;
+}
+
 /* Return number of insn mov{n|z} movk* to express constant V. Return immediates with their shifts
    for mov{n|z}, movk in IMMS. */
 static int movnzk_const (uint64_t v, int n_p, struct imm *imms) {
@@ -2091,6 +2128,9 @@ static int pattern_match_p (gen_ctx_t gen_ctx, const struct pattern *pat, MIR_in
         if (op.mode != MIR_OP_INT && op.mode != MIR_OP_UINT && op.mode != MIR_OP_REF) return FALSE;
         gen_assert (('0' <= ch && ch <= '2') || (start_ch == 'Z' && ch == '3'));
         n = ch - '0';
+        /* relocatable code: an address only as movz and 3 movk (MIR_GEN_RELOC_MOVW64) */
+        if (op.mode == MIR_OP_REF && gen_ctx->relocatable_p && (start_ch != 'Z' || n != 3))
+          return FALSE;
         if (op.mode != MIR_OP_REF) {
           v = op.u.u;
         } else if (op.u.ref->item_type == MIR_data_item && op.u.ref->u.data->name != NULL
@@ -2382,6 +2422,15 @@ static void out_insn (gen_ctx_t gen_ctx, MIR_insn_t insn, const char *replacemen
         } else {
           v = (uint64_t) op.u.ref->addr;
         }
+        if (op.mode == MIR_OP_REF && gen_ctx->relocatable_p) { /* all 4 parts, whatever they are */
+          gen_assert (start_ch == 'Z');
+          if (n == 0)
+            push_reloc (gen_ctx, MIR_GEN_RELOC_MOVW64, VARR_LENGTH (uint8_t, result_code),
+                        op.u.ref, 0);
+          imm16 = (v >> (16 * n)) & 0xffff;
+          imm16_shift = n;
+          break;
+        }
         n2 = movnzk_const (v, start_ch == 'N', immediates);
         gen_assert (n < n2);
         imm16 = immediates[n].v;
@@ -2422,6 +2471,7 @@ static void out_insn (gen_ctx_t gen_ctx, MIR_insn_t insn, const char *replacemen
           nop = 1;
         op = insn->ops[nop];
         gen_assert (op.mode == MIR_OP_LABEL || (start_ch == 'L' && op.mode == MIR_OP_REF));
+        if (op.mode == MIR_OP_REF) gen_ctx->code_frame.reloc_ok_p = FALSE;
         lr.abs_addr_p = FALSE;
         lr.short_p = start_ch == 'l';
         lr.label_val_disp = 0;
@@ -2559,19 +2609,48 @@ static uint8_t *target_translate (gen_ctx_t gen_ctx, size_t *len) {
   VARR_TRUNC (uint8_t, result_code, 0);
   VARR_TRUNC (label_ref_t, label_refs, 0);
   VARR_TRUNC (uint64_t, abs_address_locs, 0);
+  gen_ctx->code_frame.ncalls = 0;
+  gen_ctx->code_frame.nrels = 0;
+  gen_ctx->code_frame.reloc_ok_p
+    = gen_ctx->relocatable_p && curr_func_item->u.func->first_lref == NULL;
+  gen_ctx->code_frame.nmarks = 0;
   for (insn = DLIST_HEAD (MIR_insn_t, curr_func_item->u.func->insns); insn != NULL;
        insn = DLIST_NEXT (MIR_insn_t, insn)) {
     if (insn->code == MIR_LABEL) {
       set_label_disp (gen_ctx, insn, VARR_LENGTH (uint8_t, result_code));
-    } else if (insn->code != MIR_USE) {
+    } else if (insn->code == MIR_USE) {
+      if (gen_ctx->code_hook != NULL && MIR_mark_insn_p (insn)) {
+        MIR_gen_frame_t *fr = &gen_ctx->code_frame;
+        if (fr->nmarks == fr->marks_cap) {
+          fr->marks_cap = fr->marks_cap * 2 + 16;
+          fr->marks = realloc (fr->marks, fr->marks_cap * sizeof (MIR_gen_mark_t));
+          if (fr->marks == NULL) util_error (gen_ctx, "no memory");
+        }
+        fr->marks[fr->nmarks].id = insn->ops[0].u.u;
+        fr->marks[fr->nmarks++].offset = VARR_LENGTH (uint8_t, result_code);
+      }
+    } else {
       replacement = find_insn_pattern_replacement (gen_ctx, insn);
       if (replacement == NULL) {
         fprintf (stderr, "fatal failure in matching insn:");
         MIR_output_insn (ctx, stderr, insn, curr_func_item->u.func, TRUE);
         exit (1);
       } else {
+        size_t call_start = VARR_LENGTH (uint8_t, result_code);
         gen_assert (replacement != NULL);
         out_insn (gen_ctx, insn, replacement, NULL);
+        if (gen_ctx->code_hook != NULL && MIR_call_code_p (insn->code)
+            && insn->ops[0].mode == MIR_OP_REF) {
+          MIR_gen_frame_t *fr = &gen_ctx->code_frame;
+          if (fr->ncalls == fr->calls_cap) {
+            fr->calls_cap = fr->calls_cap * 2 + 16;
+            fr->calls = realloc (fr->calls, fr->calls_cap * sizeof (MIR_gen_call_t));
+            if (fr->calls == NULL) util_error (gen_ctx, "no memory");
+          }
+          fr->calls[fr->ncalls].proto = insn->ops[0].u.ref;
+          fr->calls[fr->ncalls].start = call_start;
+          fr->calls[fr->ncalls++].end = VARR_LENGTH (uint8_t, result_code);
+        }
       }
     }
   }
@@ -2593,6 +2672,9 @@ static uint8_t *target_translate (gen_ctx_t gen_ctx, size_t *len) {
       set_int64 (&VARR_ADDR (uint8_t, result_code)[lr.label_val_disp],
                  (int64_t) get_label_disp (gen_ctx, lr.u.label), 8);
       VARR_PUSH (uint64_t, abs_address_locs, lr.label_val_disp);
+      if (gen_ctx->relocatable_p)
+        push_reloc (gen_ctx, MIR_GEN_RELOC_SELF64, lr.label_val_disp, NULL,
+                    (int64_t) get_label_disp (gen_ctx, lr.u.label));
     }
   }
   while (VARR_LENGTH (uint8_t, result_code) % 16 != 0) /* Align the pool */
@@ -2616,6 +2698,25 @@ static void target_rebase (gen_ctx_t gen_ctx, uint8_t *base) {
 }
 
 static void target_change_to_direct_calls (MIR_context_t ctx MIR_UNUSED) {}
+
+void *MIR_gen_builtin_addr (MIR_context_t ctx MIR_UNUSED, const char *name) {
+  static const struct {
+    const char *name;
+    void *addr;
+  } builtins[] = {
+    {"mir.blk_mov", mir_blk_mov}, {"mir.i2ld", mir_i2ld},   {"mir.ui2ld", mir_ui2ld},
+    {"mir.f2ld", mir_f2ld},       {"mir.d2ld", mir_d2ld},   {"mir.ld2i", mir_ld2i},
+    {"mir.ld2f", mir_ld2f},       {"mir.ld2d", mir_ld2d},   {"mir.ldadd", mir_ldadd},
+    {"mir.ldsub", mir_ldsub},     {"mir.ldmul", mir_ldmul}, {"mir.lddiv", mir_lddiv},
+    {"mir.ldneg", mir_ldneg},     {"mir.ldeq", mir_ldeq},   {"mir.ldne", mir_ldne},
+    {"mir.ldlt", mir_ldlt},       {"mir.ldge", mir_ldge},   {"mir.ldgt", mir_ldgt},
+    {"mir.ldle", mir_ldle},       {"mir.va_arg", va_arg_builtin},
+    {"mir.va_block_arg", va_block_arg_builtin},
+  };
+  for (size_t i = 0; i < sizeof (builtins) / sizeof (builtins[0]); i++)
+    if (strcmp (builtins[i].name, name) == 0) return builtins[i].addr;
+  return NULL;
+}
 
 struct target_bb_version {
   uint8_t *base;
