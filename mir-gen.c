@@ -9859,9 +9859,25 @@ static void generate_func_and_redirect (MIR_context_t ctx, MIR_item_t func_item,
   _MIR_redirect_thunk (ctx, func_item->addr, addr);
 }
 
+#if !defined(_WIN32)
+#include <pthread.h>
+/* Lazy generation: the first call of a function generates its code, and in a program with threads
+   two threads can make a first call at once, of the same function or of two.  The generator's state
+   is one per context, so one generation at a time (a function another thread generated while this
+   one waited is not generated again: generate_func_code only redirects its thunk then). */
+static pthread_mutex_t lazy_gen_lock = PTHREAD_MUTEX_INITIALIZER;
+#endif
+
 static void *generate_func_and_redirect_to_func_code (MIR_context_t ctx, MIR_item_t func_item) {
+#if !defined(_WIN32)
+  pthread_mutex_lock (&lazy_gen_lock);
+#endif
   generate_func_and_redirect (ctx, func_item, TRUE);
-  return func_item->u.func->machine_code;
+  void *code = func_item->u.func->machine_code;
+#if !defined(_WIN32)
+  pthread_mutex_unlock (&lazy_gen_lock);
+#endif
+  return code;
 }
 
 void MIR_set_lazy_gen_interface (MIR_context_t ctx, MIR_item_t func_item) {
