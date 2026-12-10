@@ -9821,6 +9821,7 @@ void MIR_gen_init (MIR_context_t ctx) {
   gen_ctx->code_frame.rels = NULL;
   gen_ctx->code_frame.nrels = gen_ctx->code_frame.rels_cap = 0;
   gen_ctx->code_frame.reloc_ok_p = FALSE;
+  gen_ctx->code_frame.cfa_off = 0;
   gen_ctx->relocatable_p = FALSE;
   gen_ctx->code_frame.marks = NULL;
   gen_ctx->code_frame.nmarks = gen_ctx->code_frame.marks_cap = 0;

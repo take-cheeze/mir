@@ -139,18 +139,9 @@ static MIR_reg_t get_arg_reg (MIR_type_t arg_type, int vararg_p, size_t *int_arg
                               size_t *fp_arg_num, MIR_insn_code_t *mov_code) {
   MIR_reg_t arg_reg;
 
-  if (!vararg_p && (arg_type == MIR_T_F || arg_type == MIR_T_D)) {
-    switch (*fp_arg_num) {
-    case 0:
-    case 1:
-    case 2:
-    case 3:
-    case 4:
-    case 5:
-    case 6:
-    case 7: arg_reg = FA0_HARD_REG + *fp_arg_num; break;
-    default: arg_reg = MIR_NON_VAR; break;
-    }
+  /* psABI: a float or double goes in an int reg (as a vararg does) when no fp reg is left */
+  if (!vararg_p && (arg_type == MIR_T_F || arg_type == MIR_T_D) && *fp_arg_num < 8) {
+    arg_reg = FA0_HARD_REG + *fp_arg_num;
     (*fp_arg_num)++;
     *mov_code = arg_type == MIR_T_F ? MIR_FMOV : MIR_DMOV;
   } else { /* including LD, BLK, RBLK: */
@@ -261,6 +252,8 @@ static void gen_blk_mov (gen_ctx_t gen_ctx, MIR_insn_t anchor, size_t to_disp,
 
 #define FMVXW_CODE 0
 #define FMVXD_CODE 1
+#define FMVWX_CODE 2
+#define FMVDX_CODE 3
 
 static void machinize_call (gen_ctx_t gen_ctx, MIR_insn_t call_insn) {
   MIR_context_t ctx = gen_ctx->ctx;
@@ -743,6 +736,7 @@ DEF_VARR (label_ref_t);
 struct const_ref {
   uint64_t val;
   size_t const_addr_disp;
+  MIR_item_t ref_item; /* non-null when the constant is the address of this item */
 };
 
 typedef struct const_ref const_ref_t;
@@ -751,6 +745,7 @@ DEF_VARR (const_ref_t);
 struct target_ctx {
   unsigned char alloca_p, block_arg_func_p, leaf_p, add_nops;
   uint32_t non_vararg_int_args_num;
+  size_t non_vararg_mem_size; /* stack bytes taken by named args */
   size_t small_aggregate_save_area;
   MIR_insn_t temp_jump;
   const char *temp_jump_replacement;
@@ -768,6 +763,7 @@ struct target_ctx {
 #define leaf_p gen_ctx->target_ctx->leaf_p
 #define add_nops gen_ctx->target_ctx->add_nops
 #define non_vararg_int_args_num gen_ctx->target_ctx->non_vararg_int_args_num
+#define non_vararg_mem_size gen_ctx->target_ctx->non_vararg_mem_size
 #define small_aggregate_save_area gen_ctx->target_ctx->small_aggregate_save_area
 #define temp_jump gen_ctx->target_ctx->temp_jump
 #define temp_jump_replacement gen_ctx->target_ctx->temp_jump_replacement
@@ -877,7 +873,14 @@ static void target_machinize (gen_ctx_t gen_ctx) {
       continue;
     }
     arg_reg = get_arg_reg (type, FALSE, &int_arg_num, &fp_arg_num, &new_insn_code);
-    if (arg_reg != MIR_NON_VAR) {
+    if (arg_reg != MIR_NON_VAR && new_insn_code == MIR_MOV && (type == MIR_T_F || type == MIR_T_D)) {
+      /* a float or double in an int reg (no fp reg was left): fmv.(w|d).x */
+      new_insn = _MIR_new_unspec_insn (ctx, 3,
+                                       MIR_new_int_op (ctx, type == MIR_T_F ? FMVWX_CODE : FMVDX_CODE),
+                                       _MIR_new_var_op (ctx, i + MAX_HARD_REG + 1),
+                                       _MIR_new_var_op (ctx, arg_reg));
+      gen_add_insn_before (gen_ctx, anchor, new_insn);
+    } else if (arg_reg != MIR_NON_VAR) {
       arg_reg_op = _MIR_new_var_op (ctx, arg_reg);
       gen_mov (gen_ctx, anchor, new_insn_code, _MIR_new_var_op (ctx, i + MAX_HARD_REG + 1),
                arg_reg_op);
@@ -898,6 +901,7 @@ static void target_machinize (gen_ctx_t gen_ctx) {
     }
   }
   non_vararg_int_args_num = int_arg_num;
+  non_vararg_mem_size = mem_size;
   alloca_p = FALSE;
   leaf_p = TRUE;
   for (insn = DLIST_HEAD (MIR_insn_t, func->insns); insn != NULL; insn = next_insn) {
@@ -1025,12 +1029,16 @@ static void target_machinize (gen_ctx_t gen_ctx) {
       /* __stack: prev_sp = mem64[fp + 16] */
       gen_mov (gen_ctx, insn, MIR_MOV, prev_sp_op,
                _MIR_new_var_mem_op (ctx, MIR_T_I64, 16, FP_HARD_REG, MIR_NON_VAR, 1));
-      if (non_vararg_int_args_num != 8)
+      /* Varargs start right after the named args: in the int reg save area just below
+         prev sp when the named args left some of a0-a7 free, otherwise after the named
+         args passed on the stack.  */
+      int64_t va_off = non_vararg_int_args_num < 8
+                         ? ((int64_t) non_vararg_int_args_num - 8) * 8
+                         : (int64_t) non_vararg_mem_size;
+      if (va_off != 0)
         gen_add_insn_before (gen_ctx, insn,
                              MIR_new_insn (ctx, MIR_ADD, prev_sp_op, prev_sp_op,
-                                           MIR_new_int_op (ctx,
-                                                           ((uint64_t) non_vararg_int_args_num - 8)
-                                                             * 8)));
+                                           MIR_new_int_op (ctx, va_off)));
       gen_mov (gen_ctx, insn, MIR_MOV,
                _MIR_new_var_mem_op (ctx, MIR_T_I64, 0, va_reg, MIR_NON_VAR, 1), prev_sp_op);
       gen_delete_insn (gen_ctx, insn);
@@ -1108,6 +1116,9 @@ static void target_make_prolog_epilog (gen_ctx_t gen_ctx, bitmap_t used_hard_reg
 
   assert (curr_func_item->item_type == MIR_func_item);
   func = curr_func_item->u.func;
+  gen_ctx->code_frame.fp_p = FALSE;
+  gen_ctx->code_frame.nsaved = 0;
+  gen_ctx->code_frame.cfa_off = 0;
   for (i = saved_iregs_num = saved_fregs_num = 0; i <= MAX_HARD_REG; i++)
     if (!target_call_used_hard_reg_p (i, MIR_T_UNDEF) && bitmap_bit_p (used_hard_regs, i)
         && i != FP_HARD_REG) {
@@ -1163,6 +1174,17 @@ static void target_make_prolog_epilog (gen_ctx_t gen_ctx, bitmap_t used_hard_reg
            _MIR_new_var_mem_op (ctx, MIR_T_I64, 0, SP_HARD_REG, MIR_NON_VAR, 1),
            _MIR_new_var_op (ctx, FP_HARD_REG));             /* mem[sp] = fp */
   gen_mov (gen_ctx, anchor, MIR_MOV, fp_reg_op, sp_reg_op); /* fp = sp */
+  /* the code hook's frame: CFA = fp + frame_size, fp saved at fp + 0, ra at fp + 8 */
+  gen_ctx->code_frame.fp_p = TRUE;
+  gen_ctx->code_frame.cfa_off = (long long) frame_size;
+  gen_ctx->code_frame.saved_reg[0] = FP_HARD_REG;
+  gen_ctx->code_frame.saved_off[0] = 0;
+  gen_ctx->code_frame.nsaved = 1;
+  if (!func->jret_p) {
+    gen_ctx->code_frame.saved_reg[1] = LINK_HARD_REG;
+    gen_ctx->code_frame.saved_off[1] = 8;
+    gen_ctx->code_frame.nsaved = 2;
+  }
   if (func->vararg_p && non_vararg_int_args_num < 8) {      /* save vararg int regs: */
     MIR_reg_t base = SP_HARD_REG;
     int reg_save_area_size = 8 * (8 - non_vararg_int_args_num);
@@ -1179,6 +1201,18 @@ static void target_make_prolog_epilog (gen_ctx_t gen_ctx, bitmap_t used_hard_reg
   }
   /* Saving callee saved hard registers: */
   offset = frame_size - frame_size_after_saved_regs;
+  {
+    size_t fp_offset = offset; /* the offsets from fp (= sp here) */
+    for (i = 0; i <= MAX_HARD_REG; i++)
+      if (!target_call_used_hard_reg_p (i, MIR_T_UNDEF) && bitmap_bit_p (used_hard_regs, i)
+          && i != FP_HARD_REG) {
+        if (gen_ctx->code_frame.nsaved < 32) {
+          gen_ctx->code_frame.saved_reg[gen_ctx->code_frame.nsaved] = (int) i;
+          gen_ctx->code_frame.saved_off[gen_ctx->code_frame.nsaved++] = (long long) fp_offset;
+        }
+        fp_offset += 8;
+      }
+  }
   base_reg = get_base_reg_offset_for_saved_regs (gen_ctx, anchor, &offset);
   for (i = 0; i <= MAX_HARD_REG; i++)
     if (!target_call_used_hard_reg_p (i, MIR_T_UNDEF) && bitmap_bit_p (used_hard_regs, i)
@@ -1476,6 +1510,8 @@ static const struct pattern patterns[] = {
 
   {MIR_UNSPEC, "c" STR_VAL (FMVXW_CODE) " r r", "O53 F0 f70 rd1 rs2"}, /* fmv.x.w r0,r1 */
   {MIR_UNSPEC, "c" STR_VAL (FMVXD_CODE) " r r", "O53 F0 f71 rd1 rs2"}, /* fmv.x.d r0,r1 */
+  {MIR_UNSPEC, "c" STR_VAL (FMVWX_CODE) " r r", "O53 F0 f78 rd1 rs2"}, /* fmv.w.x r0,r1 */
+  {MIR_UNSPEC, "c" STR_VAL (FMVDX_CODE) " r r", "O53 F0 f79 rd1 rs2"}, /* fmv.d.x r0,r1 */
 
   {MIR_EXT8, "r r",
    "O13 F1 rd0 rs1 S38; O13 F5 f20 rd0 rs0 S38"}, /* slli rd,rs1,56;srai rd,rs1,56 */
@@ -2425,6 +2461,7 @@ static void out_insn (gen_ctx_t gen_ctx, MIR_insn_t insn, const char *replacemen
         } else if (ch == 'h' || ch == 'l') {
           int32_t v;
           op = insn->ops[1];
+          if (op.mode == MIR_OP_REF) gen_ctx->code_frame.reloc_ok_p = FALSE;
           if (op.mode != MIR_OP_REF) {
             v = (int32_t) op.u.i;
           } else if (op.u.ref->item_type == MIR_data_item && op.u.ref->u.data->name != NULL
@@ -2496,6 +2533,7 @@ static void out_insn (gen_ctx_t gen_ctx, MIR_insn_t insn, const char *replacemen
       case 'I': {
         op = insn->ops[1];
         gen_assert (op.mode == MIR_OP_INT || op.mode == MIR_OP_UINT || op.mode == MIR_OP_REF);
+        cr.ref_item = op.mode == MIR_OP_REF ? op.u.ref : NULL;
         if (op.mode != MIR_OP_REF) {
           cr.val = op.u.u;
         } else if (op.u.ref->item_type == MIR_data_item && op.u.ref->u.data->name != NULL
@@ -2679,6 +2717,21 @@ static uint32_t get_b_format_imm (int32_t offset) {
          | ((((d & 0xf) << 1) | ((d >> 10) & 0x1)) << 7);
 }
 
+static void push_reloc (gen_ctx_t gen_ctx, MIR_gen_reloc_kind_t kind, size_t offset,
+                        MIR_item_t item, int64_t addend) {
+  MIR_gen_frame_t *fr = &gen_ctx->code_frame;
+  if (fr->nrels == fr->rels_cap) {
+    fr->rels_cap = fr->rels_cap * 2 + 16;
+    fr->rels = realloc (fr->rels, fr->rels_cap * sizeof (MIR_gen_reloc_t));
+    if (fr->rels == NULL) util_error (gen_ctx, "no memory");
+  }
+  fr->rels[fr->nrels].kind = kind;
+  fr->rels[fr->nrels].offset = offset;
+  fr->rels[fr->nrels].slot = 0;
+  fr->rels[fr->nrels].item = item;
+  fr->rels[fr->nrels++].addend = addend;
+}
+
 static void add_consts (gen_ctx_t gen_ctx) {
   /* Setting up 64-bit const addresses */
   for (size_t i = 0; i < VARR_LENGTH (const_ref_t, const_refs); i++) {
@@ -2691,6 +2744,8 @@ static void add_consts (gen_ctx_t gen_ctx) {
     *(uint32_t *) (&VARR_ADDR (uint8_t, result_code)[cr.const_addr_disp])
       |= (disp + carry) & 0xfffff000;
     *(uint32_t *) (&VARR_ADDR (uint8_t, result_code)[cr.const_addr_disp + 4]) |= disp << 20;
+    if (cr.ref_item != NULL && gen_ctx->relocatable_p)
+      push_reloc (gen_ctx, MIR_GEN_RELOC_ABS64, VARR_LENGTH (uint8_t, result_code), cr.ref_item, 0);
     put_uint64 (gen_ctx, cr.val, 8);
   }
 }
@@ -2750,19 +2805,48 @@ static uint8_t *target_translate (gen_ctx_t gen_ctx, size_t *len) {
   VARR_TRUNC (label_ref_t, label_refs, 0);
   VARR_TRUNC (const_ref_t, const_refs, 0);
   VARR_TRUNC (uint64_t, abs_address_locs, 0);
+  gen_ctx->code_frame.ncalls = 0;
+  gen_ctx->code_frame.nmarks = 0;
+  gen_ctx->code_frame.nrels = 0;
+  gen_ctx->code_frame.reloc_ok_p
+    = gen_ctx->relocatable_p && curr_func_item->u.func->first_lref == NULL;
   for (insn = DLIST_HEAD (MIR_insn_t, curr_func_item->u.func->insns); insn != NULL;
        insn = DLIST_NEXT (MIR_insn_t, insn)) {
     if (insn->code == MIR_LABEL) {
       set_label_disp (gen_ctx, insn, VARR_LENGTH (uint8_t, result_code));
-    } else if (insn->code != MIR_USE) {
+    } else if (insn->code == MIR_USE) {
+      if (gen_ctx->code_hook != NULL && MIR_mark_insn_p (insn)) {
+        MIR_gen_frame_t *fr = &gen_ctx->code_frame;
+        if (fr->nmarks == fr->marks_cap) {
+          fr->marks_cap = fr->marks_cap * 2 + 16;
+          fr->marks = realloc (fr->marks, fr->marks_cap * sizeof (MIR_gen_mark_t));
+          if (fr->marks == NULL) util_error (gen_ctx, "no memory");
+        }
+        fr->marks[fr->nmarks].id = insn->ops[0].u.u;
+        fr->marks[fr->nmarks++].offset = VARR_LENGTH (uint8_t, result_code);
+      }
+    } else {
       replacement = find_insn_pattern_replacement (gen_ctx, insn);
       if (replacement == NULL) {
         fprintf (stderr, "fatal failure in matching insn:");
         MIR_output_insn (ctx, stderr, insn, curr_func_item->u.func, TRUE);
         exit (1);
       } else {
+        size_t call_start = VARR_LENGTH (uint8_t, result_code);
         gen_assert (replacement != NULL);
         out_insn (gen_ctx, insn, replacement, NULL);
+        if (gen_ctx->code_hook != NULL && MIR_call_code_p (insn->code)
+            && insn->ops[0].mode == MIR_OP_REF) {
+          MIR_gen_frame_t *fr = &gen_ctx->code_frame;
+          if (fr->ncalls == fr->calls_cap) {
+            fr->calls_cap = fr->calls_cap * 2 + 16;
+            fr->calls = realloc (fr->calls, fr->calls_cap * sizeof (MIR_gen_call_t));
+            if (fr->calls == NULL) util_error (gen_ctx, "no memory");
+          }
+          fr->calls[fr->ncalls].proto = insn->ops[0].u.ref;
+          fr->calls[fr->ncalls].start = call_start;
+          fr->calls[fr->ncalls++].end = VARR_LENGTH (uint8_t, result_code);
+        }
       }
     }
   }
@@ -2803,6 +2887,9 @@ static uint8_t *target_translate (gen_ctx_t gen_ctx, size_t *len) {
       set_int64 (&VARR_ADDR (uint8_t, result_code)[lr.label_val_disp],
                  (int64_t) get_label_disp (gen_ctx, lr.u.label), 8);
       VARR_PUSH (uint64_t, abs_address_locs, lr.label_val_disp);
+      if (gen_ctx->relocatable_p)
+        push_reloc (gen_ctx, MIR_GEN_RELOC_SELF64, lr.label_val_disp, NULL,
+                    (int64_t) get_label_disp (gen_ctx, lr.u.label));
     }
   }
   while (VARR_LENGTH (uint8_t, result_code) % 8 != 0) /* Align the pool */
@@ -2829,6 +2916,25 @@ static void target_rebase (gen_ctx_t gen_ctx, uint8_t *base) {
 }
 
 static void target_change_to_direct_calls (MIR_context_t ctx MIR_UNUSED) {}
+
+void *MIR_gen_builtin_addr (MIR_context_t ctx MIR_UNUSED, const char *name) {
+  static const struct {
+    const char *name;
+    void *addr;
+  } builtins[] = {
+    {"mir.blk_mov", mir_blk_mov}, {"mir.i2ld", mir_i2ld},     {"mir.ui2ld", mir_ui2ld},
+    {"mir.f2ld", mir_f2ld},       {"mir.d2ld", mir_d2ld},     {"mir.ld2i", mir_ld2i},
+    {"mir.ld2f", mir_ld2f},       {"mir.ld2d", mir_ld2d},     {"mir.ldadd", mir_ldadd},
+    {"mir.ldsub", mir_ldsub},     {"mir.ldmul", mir_ldmul},   {"mir.lddiv", mir_lddiv},
+    {"mir.ldneg", mir_ldneg},     {"mir.ldeq", mir_ldeq},     {"mir.ldne", mir_ldne},
+    {"mir.ldlt", mir_ldlt},       {"mir.ldge", mir_ldge},     {"mir.ldgt", mir_ldgt},
+    {"mir.ldle", mir_ldle},       {"mir.va_arg", va_arg_builtin},
+    {"mir.va_block_arg", va_block_arg_builtin},
+  };
+  for (size_t i = 0; i < sizeof (builtins) / sizeof (builtins[0]); i++)
+    if (strcmp (builtins[i].name, name) == 0) return builtins[i].addr;
+  return NULL;
+}
 
 struct target_bb_version {
   uint8_t *base;
@@ -2988,6 +3094,10 @@ static void target_init (gen_ctx_t gen_ctx) {
   MIR_var_t args2[] = {{MIR_T_D, "src", 0}};
   _MIR_register_unspec_insn (ctx, FMVXW_CODE, "fmv.x.w", 1, &res, 1, FALSE, args1);
   _MIR_register_unspec_insn (ctx, FMVXD_CODE, "fmv.x.d", 1, &res, 1, FALSE, args2);
+  MIR_type_t fres = MIR_T_F, dres = MIR_T_D;
+  MIR_var_t args3[] = {{MIR_T_I64, "src", 0}};
+  _MIR_register_unspec_insn (ctx, FMVWX_CODE, "fmv.w.x", 1, &fres, 1, FALSE, args3);
+  _MIR_register_unspec_insn (ctx, FMVDX_CODE, "fmv.d.x", 1, &dres, 1, FALSE, args3);
   patterns_init (gen_ctx);
   temp_jump = MIR_new_insn (ctx, MIR_JMP, MIR_new_label_op (ctx, NULL));
   temp_jump_replacement = find_insn_pattern_replacement (gen_ctx, temp_jump);
