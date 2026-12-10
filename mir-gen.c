@@ -248,6 +248,7 @@ struct gen_ctx {
   MIR_gen_code_hook_t code_hook; /* MIR_gen_set_code_hook */
   void *code_hook_data;
   MIR_gen_frame_t code_frame;
+  int relocatable_p; /* MIR_gen_set_relocatable */
   void *bb_wrapper;                /* to jump to lazy basic block generation */
   VARR (spot_attr_t) * spot2attr;  /* map: spot number -> spot_attr */
   VARR (spot_attr_t) * spot_attrs; /* spot attrs wit only non-zero properies */
@@ -5636,7 +5637,8 @@ static int get_int_const (gen_ctx_t gen_ctx, MIR_op_t *op_ref, int64_t *c) {
   }
   if (op_ref->mode == MIR_OP_INT || op_ref->mode == MIR_OP_UINT) {
     *c = op_ref->u.i;
-  } else if (op_ref->mode == MIR_OP_REF && op_ref->u.ref->item_type != MIR_func_item) {
+  } else if (op_ref->mode == MIR_OP_REF && op_ref->u.ref->item_type != MIR_func_item
+             && !gen_ctx->relocatable_p) {
     *c = get_ref_value (gen_ctx, op_ref);
   } else {
     return FALSE;
@@ -9631,6 +9633,15 @@ void MIR_gen_set_code_hook (MIR_context_t ctx, MIR_gen_code_hook_t hook, void *d
   gen_ctx->code_hook_data = data;
 }
 
+void MIR_gen_set_relocatable (MIR_context_t ctx, int relocatable_p) {
+  gen_ctx_t gen_ctx = *gen_ctx_loc (ctx);
+  if (gen_ctx == NULL) {
+    fprintf (stderr, "Calling MIR_gen_set_relocatable before MIR_gen_init -- good bye\n");
+    exit (1);
+  }
+  gen_ctx->relocatable_p = relocatable_p;
+}
+
 void MIR_gen_set_optimize_level (MIR_context_t ctx, unsigned int level) {
   gen_ctx_t gen_ctx = *gen_ctx_loc (ctx);
   if (gen_ctx == NULL) {
@@ -9754,6 +9765,10 @@ void MIR_gen_init (MIR_context_t ctx) {
   gen_ctx->code_hook_data = NULL;
   gen_ctx->code_frame.calls = NULL;
   gen_ctx->code_frame.ncalls = gen_ctx->code_frame.calls_cap = 0;
+  gen_ctx->code_frame.rels = NULL;
+  gen_ctx->code_frame.nrels = gen_ctx->code_frame.rels_cap = 0;
+  gen_ctx->code_frame.reloc_ok_p = FALSE;
+  gen_ctx->relocatable_p = FALSE;
   optimize_level = 2;
   gen_ctx->target_ctx = NULL;
   gen_ctx->data_flow_ctx = NULL;
@@ -9820,6 +9835,7 @@ void MIR_gen_finish (MIR_context_t ctx) {
     exit (1);
   }
   free (gen_ctx->code_frame.calls);
+  free (gen_ctx->code_frame.rels);
   finish_data_flow (gen_ctx);
   finish_ssa (gen_ctx);
   finish_gvn (gen_ctx);

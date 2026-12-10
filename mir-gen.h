@@ -42,10 +42,35 @@ typedef struct MIR_gen_frame {
   long long saved_off[16]; /* from the frame pointer */
   MIR_gen_call_t *calls;
   size_t ncalls, calls_cap;
+  /* Only after MIR_gen_set_relocatable (ctx, TRUE): */
+  int reloc_ok_p; /* FALSE when the code holds an address the relocations do not cover */
+  struct MIR_gen_reloc *rels;
+  size_t nrels, rels_cap;
 } MIR_gen_frame_t;
 typedef void (*MIR_gen_code_hook_t) (MIR_context_t ctx, MIR_item_t func_item, uint8_t *code,
                                      size_t code_len, const MIR_gen_frame_t *frame, void *data);
 extern void MIR_gen_set_code_hook (MIR_context_t ctx, MIR_gen_code_hook_t hook, void *data);
+
+/* Relocatable code (x86-64): no item address is folded into an instruction's immediate or displacement,
+   and the hook's frame lists every place in the code that holds one, so the code can be saved and later
+   put at another address in another process.  Each relocation, with S the value of the item's address
+   (as MIR code sees it: a function's thunk, an import's resolved address, a data item's data) and B the
+   address of the code:
+     ABS64: the 8 bytes at offset are S + addend.
+     SELF64: the 8 bytes at offset are B + addend (an address in the function itself, e.g. switch tables).
+     CALL/JMP: the 6 bytes at offset are a call/jmp to S.  slot is the offset of an 8-byte slot in the
+       code that the insn can use: "ff 15/25 disp32(rip)" through the slot holding S, or, when S is in
+       range, "40 e8/e9 rel32".  The hook sees the form chosen for this address.
+   MIR_gen_builtin_addr gives the address of MIR's own helpers (import items named mir.*). */
+typedef enum { MIR_GEN_RELOC_ABS64, MIR_GEN_RELOC_SELF64, MIR_GEN_RELOC_CALL, MIR_GEN_RELOC_JMP } MIR_gen_reloc_kind_t;
+typedef struct MIR_gen_reloc {
+  MIR_gen_reloc_kind_t kind;
+  size_t offset, slot;
+  MIR_item_t item; /* NULL for SELF64 */
+  int64_t addend;
+} MIR_gen_reloc_t;
+extern void MIR_gen_set_relocatable (MIR_context_t ctx, int relocatable_p);
+extern void *MIR_gen_builtin_addr (MIR_context_t ctx, const char *name);
 
 #ifdef __cplusplus
 }

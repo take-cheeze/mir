@@ -607,6 +607,7 @@ struct const_ref {
   size_t pc;             /* where rel32 address should be in code */
   size_t next_insn_disp; /* displacement of the next insn */
   size_t const_num;
+  MIR_item_t ref_item; /* non-null when the constant is the address of this item */
 };
 
 typedef struct const_ref const_ref_t;
@@ -2013,6 +2014,8 @@ static int pattern_match_p (gen_ctx_t gen_ctx, const struct pattern *pat, MIR_in
         return FALSE;
       ch = *++p;
       gen_assert ('0' <= ch && ch <= '3');
+      /* relocatable code: an address only as imm64 or in the const pool */
+      if (op_ref->mode == MIR_OP_REF && gen_ctx->relocatable_p && ch != '3') return FALSE;
       int64_t n = int_value (gen_ctx, op_ref);
       if ((ch == '0' && !int8_p (n)) || (ch == '1' && !int16_p (n)) || (ch == '2' && !int32_p (n)))
         return FALSE;
@@ -2333,8 +2336,23 @@ static size_t add_to_const_pool (struct gen_ctx *gen_ctx, uint64_t v) {
   return len;
 }
 
+static void push_reloc (gen_ctx_t gen_ctx, MIR_gen_reloc_kind_t kind, size_t offset, size_t slot,
+                        MIR_item_t item, int64_t addend) {
+  MIR_gen_frame_t *fr = &gen_ctx->code_frame;
+  if (fr->nrels == fr->rels_cap) {
+    fr->rels_cap = fr->rels_cap * 2 + 16;
+    fr->rels = realloc (fr->rels, fr->rels_cap * sizeof (MIR_gen_reloc_t));
+    if (fr->rels == NULL) util_error (gen_ctx, "no memory");
+  }
+  fr->rels[fr->nrels].kind = kind;
+  fr->rels[fr->nrels].offset = offset;
+  fr->rels[fr->nrels].slot = slot;
+  fr->rels[fr->nrels].item = item;
+  fr->rels[fr->nrels++].addend = addend;
+}
+
 static int setup_imm_addr (struct gen_ctx *gen_ctx, uint64_t v, int *mod, int *rm, int64_t *disp32,
-                           int call_p, MIR_item_t func_item) {
+                           int call_p, MIR_item_t func_item, MIR_item_t ref_item) {
   const_ref_t cr;
   size_t n;
 
@@ -2345,6 +2363,7 @@ static int setup_imm_addr (struct gen_ctx *gen_ctx, uint64_t v, int *mod, int *r
   cr.pc = 0;
   cr.next_insn_disp = 0;
   cr.const_num = n;
+  cr.ref_item = ref_item;
   VARR_PUSH (const_ref_t, const_refs, cr);
   return (int) VARR_LENGTH (const_ref_t, const_refs) - 1;
 }
@@ -2533,6 +2552,7 @@ static void out_insn (gen_ctx_t gen_ctx, MIR_insn_t insn, const char *replacemen
     int64_t disp32 = -1, imm32 = -1;
     int imm64_p = FALSE;
     uint64_t imm64 = 0, v;
+    MIR_item_t imm64_item = NULL;
     const MIR_op_t *op_ref;
     int const_ref_num = -1, label_ref_num = -1, switch_table_addr_p = FALSE;
 
@@ -2639,6 +2659,7 @@ static void out_insn (gen_ctx_t gen_ctx, MIR_insn_t insn, const char *replacemen
             gen_assert (op2.mode == MIR_OP_INT || op2.mode == MIR_OP_UINT
                         || op2.mode == MIR_OP_REF);
             mem.index = MIR_NON_VAR;
+            if (op2.mode == MIR_OP_REF) gen_ctx->code_frame.reloc_ok_p = FALSE;
             mem.disp = int_value (gen_ctx, &op2);
           }
         } else if (ch == 'd') {
@@ -2669,6 +2690,12 @@ static void out_insn (gen_ctx_t gen_ctx, MIR_insn_t insn, const char *replacemen
         gen_assert (op_ref->mode == MIR_OP_INT || op_ref->mode == MIR_OP_UINT
                     || op_ref->mode == MIR_OP_REF);
         int64_t n = int_value (gen_ctx, op_ref);
+        if (op_ref->mode == MIR_OP_REF) {
+          if (start_ch == 'J')
+            imm64_item = op_ref->u.ref;
+          else
+            gen_ctx->code_frame.reloc_ok_p = FALSE;
+        }
         if (start_ch == 'i') {
           gen_assert (int8_p (n));
           imm8 = (uint8_t) n;
@@ -2726,7 +2753,8 @@ static void out_insn (gen_ctx_t gen_ctx, MIR_insn_t insn, const char *replacemen
         MIR_item_t func_item
           = op_ref->mode != MIR_OP_REF || op_ref->u.ref->item_type != MIR_func_item ? NULL
                                                                                     : op_ref->u.ref;
-        const_ref_num = setup_imm_addr (gen_ctx, v, &mod, &rm, &disp32, TRUE, func_item);
+        const_ref_num = setup_imm_addr (gen_ctx, v, &mod, &rm, &disp32, TRUE, func_item,
+                                        op_ref->mode == MIR_OP_REF ? op_ref->u.ref : NULL);
         break;
       case '/':
         ch = *++p;
@@ -2753,7 +2781,7 @@ static void out_insn (gen_ctx_t gen_ctx, MIR_insn_t insn, const char *replacemen
         ++p;
         v = read_hex (&p);
         gen_assert (const_ref_num < 0 && disp32 < 0);
-        const_ref_num = setup_imm_addr (gen_ctx, v, &mod, &rm, &disp32, FALSE, NULL);
+        const_ref_num = setup_imm_addr (gen_ctx, v, &mod, &rm, &disp32, FALSE, NULL, NULL);
         break;
       case 'h':
         ++p;
@@ -2823,7 +2851,12 @@ static void out_insn (gen_ctx_t gen_ctx, MIR_insn_t insn, const char *replacemen
     if (disp32 >= 0) put_uint64 (gen_ctx, disp32, 4);
     if (imm8 >= 0) put_byte (gen_ctx, imm8);
     if (imm32 >= 0) put_uint64 (gen_ctx, imm32, 4);
-    if (imm64_p) put_uint64 (gen_ctx, imm64, 8);
+    if (imm64_p) {
+      if (imm64_item != NULL && gen_ctx->relocatable_p)
+        push_reloc (gen_ctx, MIR_GEN_RELOC_ABS64, VARR_LENGTH (uint8_t, result_code), 0, imm64_item,
+                    0);
+      put_uint64 (gen_ctx, imm64, 8);
+    }
 
     if (switch_table_addr_p) {
       switch_table_addr_start_offset = (int) VARR_LENGTH (uint8_t, result_code);
@@ -2891,6 +2924,9 @@ static uint8_t *translate_finish (gen_ctx_t gen_ctx, size_t *len) {
       set_int64 (&VARR_ADDR (uint8_t, result_code)[lr.label_val_disp],
                  (int64_t) get_label_disp (gen_ctx, lr.u.label), 8);
       VARR_PUSH (uint64_t, abs_address_locs, lr.label_val_disp);
+      if (gen_ctx->relocatable_p)
+        push_reloc (gen_ctx, MIR_GEN_RELOC_SELF64, lr.label_val_disp, 0, NULL,
+                    (int64_t) get_label_disp (gen_ctx, lr.u.label));
     } else if (lr.short_p) {
       int64_t disp = (int64_t) get_label_disp (gen_ctx, lr.u.label) - (int64_t) lr.next_insn_disp;
       gen_assert (-128 <= disp && disp < 128);
@@ -2907,6 +2943,16 @@ static uint8_t *translate_finish (gen_ctx_t gen_ctx, size_t *len) {
 
     set_int64 (VARR_ADDR (uint8_t, result_code) + cr.pc,
                VARR_LENGTH (uint8_t, result_code) - cr.next_insn_disp, 4);
+    if (cr.ref_item != NULL && gen_ctx->relocatable_p) {
+      uint8_t *code = VARR_ADDR (uint8_t, result_code);
+      if (cr.call_p && cr.pc >= 2 && code[cr.pc - 2] == 0xff
+          && (code[cr.pc - 1] == 0x15 || code[cr.pc - 1] == 0x25))
+        push_reloc (gen_ctx, code[cr.pc - 1] == 0x15 ? MIR_GEN_RELOC_CALL : MIR_GEN_RELOC_JMP,
+                    cr.pc - 2, VARR_LENGTH (uint8_t, result_code), cr.ref_item, 0);
+      else
+        push_reloc (gen_ctx, MIR_GEN_RELOC_ABS64, VARR_LENGTH (uint8_t, result_code), 0,
+                    cr.ref_item, 0);
+    }
     put_uint64 (gen_ctx, VARR_GET (uint64_t, const_pool, cr.const_num), 8);
     put_uint64 (gen_ctx, 0, 8); /* keep 16 bytes align */
   }
@@ -2939,6 +2985,9 @@ static uint8_t *target_translate (gen_ctx_t gen_ctx, size_t *len) {
   translate_init (gen_ctx);
   curr_size = 0;
   gen_ctx->code_frame.ncalls = 0;
+  gen_ctx->code_frame.nrels = 0;
+  gen_ctx->code_frame.reloc_ok_p
+    = gen_ctx->relocatable_p && curr_func_item->u.func->first_lref == NULL;
   VARR_TRUNC (int, insn_pattern_indexes, 0);
   for (insn = DLIST_HEAD (MIR_insn_t, curr_func_item->u.func->insns); insn != NULL;
        insn = DLIST_NEXT (MIR_insn_t, insn)) {
@@ -3027,6 +3076,24 @@ static void change_calls (gen_ctx_t gen_ctx, uint8_t *base) {
     set_int64 (rel_insn + 2, off, 4);
     _MIR_change_code (ctx, (uint8_t *) base + cr.pc - 2, (uint8_t *) rel_insn, 6);
   }
+}
+
+void *MIR_gen_builtin_addr (MIR_context_t ctx MIR_UNUSED, const char *name) {
+  static const struct {
+    const char *name;
+    void *addr;
+  } builtins[] = {
+    {"mir.ui2f", mir_ui2f},
+    {"mir.ui2d", mir_ui2d},
+    {"mir.ui2ld", mir_ui2ld},
+    {"mir.ld2i", mir_ld2i},
+    {"mir.va_arg", va_arg_builtin},
+    {"mir.va_block_arg", va_block_arg_builtin},
+    {"mir.arg_memcpy", memcpy},
+  };
+  for (size_t i = 0; i < sizeof (builtins) / sizeof (builtins[0]); i++)
+    if (strcmp (builtins[i].name, name) == 0) return builtins[i].addr;
+  return NULL;
 }
 
 static void target_rebase (gen_ctx_t gen_ctx, uint8_t *base) {
