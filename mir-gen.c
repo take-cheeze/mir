@@ -7316,6 +7316,7 @@ struct ra_ctx {
   VARR (spill_cache_el_t) * spill_cache;
   uint32_t spill_cache_age;
   bitmap_t conflict_locs1;
+  bitmap_t gap_bbs; /* gap_lr_spill_cost: empty between its calls */
   reg_info_t *curr_reg_infos;
   int in_reloads_num, out_reloads_num;
   insn_reload_t in_reloads[MAX_INSN_RELOADS], out_reloads[MAX_INSN_RELOADS];
@@ -7335,6 +7336,7 @@ struct ra_ctx {
 #define spill_cache gen_ctx->ra_ctx->spill_cache
 #define spill_cache_age gen_ctx->ra_ctx->spill_cache_age
 #define conflict_locs1 gen_ctx->ra_ctx->conflict_locs1
+#define gap_bbs gen_ctx->ra_ctx->gap_bbs
 #define curr_reg_infos gen_ctx->ra_ctx->curr_reg_infos
 #define in_reloads_num gen_ctx->ra_ctx->in_reloads_num
 #define out_reloads_num gen_ctx->ra_ctx->out_reloads_num
@@ -7517,9 +7519,10 @@ static int available_hreg_p (int hreg, MIR_reg_t type, int nregs, bitmap_t *conf
 /* Return cost spill of given lr */
 static int gap_lr_spill_cost (gen_ctx_t gen_ctx, live_range_t lr) {
   int cost_factor = LOOP_COST_FACTOR / 2;
-  bitmap_clear (temp_bitmap);
+  /* (not temp_bitmap: clearing it made every call grow it again a word at a time up to the
+     greatest BB index, which in a long function was most of the allocator's time) */
   for (lr_bb_t lr_bb = lr->lr_bb; lr_bb != NULL; lr_bb = lr_bb->next)
-    bitmap_set_bit_p (temp_bitmap, lr_bb->bb->index);
+    bitmap_set_bit_p (gap_bbs, lr_bb->bb->index);
   int cost = 0;
   for (lr_bb_t lr_bb = lr->lr_bb; lr_bb != NULL; lr_bb = lr_bb->next) {
     bb_t bb = lr_bb->bb;
@@ -7527,17 +7530,19 @@ static int gap_lr_spill_cost (gen_ctx_t gen_ctx, live_range_t lr) {
     edge_t e;
     max_level = -1;
     for (e = DLIST_HEAD (out_edge_t, bb->out_edges); e != NULL; e = DLIST_NEXT (out_edge_t, e))
-      if (!bitmap_bit_p (temp_bitmap, e->dst->index)
+      if (!bitmap_bit_p (gap_bbs, e->dst->index)
           && (level = bb_loop_level (e->dst) + 1) > max_level)
         max_level = level;
     if (max_level >= 0) cost += (max_level < bb_level ? max_level : bb_level) * cost_factor;
     max_level = -1;
     for (e = DLIST_HEAD (in_edge_t, bb->in_edges); e != NULL; e = DLIST_NEXT (in_edge_t, e))
-      if (!bitmap_bit_p (temp_bitmap, e->src->index)
+      if (!bitmap_bit_p (gap_bbs, e->src->index)
           && (level = bb_loop_level (e->src) + 1) > max_level)
         max_level = level;
     if (max_level >= 0) cost += (max_level < bb_level ? max_level : bb_level) * cost_factor;
   }
+  for (lr_bb_t lr_bb = lr->lr_bb; lr_bb != NULL; lr_bb = lr_bb->next)
+    bitmap_clear_bit_p (gap_bbs, lr_bb->bb->index);
   return cost;
 }
 
@@ -8697,6 +8702,7 @@ static void init_ra (gen_ctx_t gen_ctx) {
   VARR_CREATE (spill_cache_el_t, spill_cache, alloc, 0);
   spill_cache_age = 0;
   conflict_locs1 = bitmap_create2 (alloc, 3 * MAX_HARD_REG / 2);
+  gap_bbs = bitmap_create (alloc);
 }
 
 static void finish_ra (gen_ctx_t gen_ctx) {
@@ -8715,6 +8721,7 @@ static void finish_ra (gen_ctx_t gen_ctx) {
   finish_lr_gap_tab (gen_ctx);
   VARR_DESTROY (spill_cache_el_t, spill_cache);
   bitmap_destroy (conflict_locs1);
+  bitmap_destroy (gap_bbs);
   gen_free (gen_ctx, gen_ctx->ra_ctx);
   gen_ctx->ra_ctx = NULL;
 }
