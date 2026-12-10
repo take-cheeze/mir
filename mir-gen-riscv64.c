@@ -2806,6 +2806,7 @@ static uint8_t *target_translate (gen_ctx_t gen_ctx, size_t *len) {
   VARR_TRUNC (const_ref_t, const_refs, 0);
   VARR_TRUNC (uint64_t, abs_address_locs, 0);
   gen_ctx->code_frame.ncalls = 0;
+  gen_ctx->code_frame.nmarks = 0;
   gen_ctx->code_frame.nrels = 0;
   gen_ctx->code_frame.reloc_ok_p
     = gen_ctx->relocatable_p && curr_func_item->u.func->first_lref == NULL;
@@ -2813,7 +2814,18 @@ static uint8_t *target_translate (gen_ctx_t gen_ctx, size_t *len) {
        insn = DLIST_NEXT (MIR_insn_t, insn)) {
     if (insn->code == MIR_LABEL) {
       set_label_disp (gen_ctx, insn, VARR_LENGTH (uint8_t, result_code));
-    } else if (insn->code != MIR_USE) {
+    } else if (insn->code == MIR_USE) {
+      if (gen_ctx->code_hook != NULL && MIR_mark_insn_p (insn)) {
+        MIR_gen_frame_t *fr = &gen_ctx->code_frame;
+        if (fr->nmarks == fr->marks_cap) {
+          fr->marks_cap = fr->marks_cap * 2 + 16;
+          fr->marks = realloc (fr->marks, fr->marks_cap * sizeof (MIR_gen_mark_t));
+          if (fr->marks == NULL) util_error (gen_ctx, "no memory");
+        }
+        fr->marks[fr->nmarks].id = insn->ops[0].u.u;
+        fr->marks[fr->nmarks++].offset = VARR_LENGTH (uint8_t, result_code);
+      }
+    } else {
       replacement = find_insn_pattern_replacement (gen_ctx, insn);
       if (replacement == NULL) {
         fprintf (stderr, "fatal failure in matching insn:");
