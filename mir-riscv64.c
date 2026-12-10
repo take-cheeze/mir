@@ -374,7 +374,7 @@ void *_MIR_get_ff_call (MIR_context_t ctx, size_t nres, MIR_type_t *res_types, s
         if (type == MIR_T_LD) n_xregs++;
       }
     } else if (type == MIR_T_F || type == MIR_T_D) {
-      if (i >= arg_vars_num) { /* vararg */
+      if (i >= arg_vars_num || n_fregs >= 8) { /* vararg, or no fp reg left: as an int */
         if (n_xregs >= 8) blk_offset += 8;
         n_xregs++;
       } else {
@@ -452,7 +452,7 @@ void *_MIR_get_ff_call (MIR_context_t ctx, size_t nres, MIR_type_t *res_types, s
       }
       push_insns (code, &pat, sizeof (pat));
     } else if (type == MIR_T_F || type == MIR_T_D) {
-      if (i >= arg_vars_num) { /* vararg */
+      if (i >= arg_vars_num || n_fregs >= 8) { /* vararg, or no fp reg left: as an int */
         pat = type == MIR_T_F ? flw_arg_pat : fld_arg_pat;
         pat |= get_i_format_imm (offset) | get_i_format_rd (1); /* fl(w|d) ft1, <offset>(s1) */
         push_insns (code, &pat, sizeof (pat));

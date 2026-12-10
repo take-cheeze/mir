@@ -139,18 +139,9 @@ static MIR_reg_t get_arg_reg (MIR_type_t arg_type, int vararg_p, size_t *int_arg
                               size_t *fp_arg_num, MIR_insn_code_t *mov_code) {
   MIR_reg_t arg_reg;
 
-  if (!vararg_p && (arg_type == MIR_T_F || arg_type == MIR_T_D)) {
-    switch (*fp_arg_num) {
-    case 0:
-    case 1:
-    case 2:
-    case 3:
-    case 4:
-    case 5:
-    case 6:
-    case 7: arg_reg = FA0_HARD_REG + *fp_arg_num; break;
-    default: arg_reg = MIR_NON_VAR; break;
-    }
+  /* psABI: a float or double goes in an int reg (as a vararg does) when no fp reg is left */
+  if (!vararg_p && (arg_type == MIR_T_F || arg_type == MIR_T_D) && *fp_arg_num < 8) {
+    arg_reg = FA0_HARD_REG + *fp_arg_num;
     (*fp_arg_num)++;
     *mov_code = arg_type == MIR_T_F ? MIR_FMOV : MIR_DMOV;
   } else { /* including LD, BLK, RBLK: */
@@ -261,6 +252,8 @@ static void gen_blk_mov (gen_ctx_t gen_ctx, MIR_insn_t anchor, size_t to_disp,
 
 #define FMVXW_CODE 0
 #define FMVXD_CODE 1
+#define FMVWX_CODE 2
+#define FMVDX_CODE 3
 
 static void machinize_call (gen_ctx_t gen_ctx, MIR_insn_t call_insn) {
   MIR_context_t ctx = gen_ctx->ctx;
@@ -880,7 +873,14 @@ static void target_machinize (gen_ctx_t gen_ctx) {
       continue;
     }
     arg_reg = get_arg_reg (type, FALSE, &int_arg_num, &fp_arg_num, &new_insn_code);
-    if (arg_reg != MIR_NON_VAR) {
+    if (arg_reg != MIR_NON_VAR && new_insn_code == MIR_MOV && (type == MIR_T_F || type == MIR_T_D)) {
+      /* a float or double in an int reg (no fp reg was left): fmv.(w|d).x */
+      new_insn = _MIR_new_unspec_insn (ctx, 3,
+                                       MIR_new_int_op (ctx, type == MIR_T_F ? FMVWX_CODE : FMVDX_CODE),
+                                       _MIR_new_var_op (ctx, i + MAX_HARD_REG + 1),
+                                       _MIR_new_var_op (ctx, arg_reg));
+      gen_add_insn_before (gen_ctx, anchor, new_insn);
+    } else if (arg_reg != MIR_NON_VAR) {
       arg_reg_op = _MIR_new_var_op (ctx, arg_reg);
       gen_mov (gen_ctx, anchor, new_insn_code, _MIR_new_var_op (ctx, i + MAX_HARD_REG + 1),
                arg_reg_op);
@@ -1510,6 +1510,8 @@ static const struct pattern patterns[] = {
 
   {MIR_UNSPEC, "c" STR_VAL (FMVXW_CODE) " r r", "O53 F0 f70 rd1 rs2"}, /* fmv.x.w r0,r1 */
   {MIR_UNSPEC, "c" STR_VAL (FMVXD_CODE) " r r", "O53 F0 f71 rd1 rs2"}, /* fmv.x.d r0,r1 */
+  {MIR_UNSPEC, "c" STR_VAL (FMVWX_CODE) " r r", "O53 F0 f78 rd1 rs2"}, /* fmv.w.x r0,r1 */
+  {MIR_UNSPEC, "c" STR_VAL (FMVDX_CODE) " r r", "O53 F0 f79 rd1 rs2"}, /* fmv.d.x r0,r1 */
 
   {MIR_EXT8, "r r",
    "O13 F1 rd0 rs1 S38; O13 F5 f20 rd0 rs0 S38"}, /* slli rd,rs1,56;srai rd,rs1,56 */
@@ -3080,6 +3082,10 @@ static void target_init (gen_ctx_t gen_ctx) {
   MIR_var_t args2[] = {{MIR_T_D, "src", 0}};
   _MIR_register_unspec_insn (ctx, FMVXW_CODE, "fmv.x.w", 1, &res, 1, FALSE, args1);
   _MIR_register_unspec_insn (ctx, FMVXD_CODE, "fmv.x.d", 1, &res, 1, FALSE, args2);
+  MIR_type_t fres = MIR_T_F, dres = MIR_T_D;
+  MIR_var_t args3[] = {{MIR_T_I64, "src", 0}};
+  _MIR_register_unspec_insn (ctx, FMVWX_CODE, "fmv.w.x", 1, &fres, 1, FALSE, args3);
+  _MIR_register_unspec_insn (ctx, FMVDX_CODE, "fmv.d.x", 1, &dres, 1, FALSE, args3);
   patterns_init (gen_ctx);
   temp_jump = MIR_new_insn (ctx, MIR_JMP, MIR_new_label_op (ctx, NULL));
   temp_jump_replacement = find_insn_pattern_replacement (gen_ctx, temp_jump);
