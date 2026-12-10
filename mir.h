@@ -550,6 +550,14 @@ extern MIR_insn_t MIR_new_call_insn (MIR_context_t ctx, size_t nops, ...);
 extern MIR_insn_t MIR_new_jcall_insn (MIR_context_t ctx, size_t nops, ...);
 extern MIR_insn_t MIR_new_ret_insn (MIR_context_t ctx, size_t nops, ...);
 extern MIR_insn_t MIR_copy_insn (MIR_context_t ctx, MIR_insn_t insn);
+/* A mark: an insn that makes no code, whose place in the machine code the generator's code hook reports
+   (MIR_gen_frame_t marks, mir-gen.h) under the caller's id, e.g. a source line's. The generator keeps it where
+   its neighbours go as well as it can: it may be moved or copied with them and is deleted with unreachable code,
+   so a mark's offset is approximate in optimized code. A mark is a use insn with one integer operand, the id
+   (MIR_mark_insn_p); it is for the generator only: the interpreter passes over it, and it cannot be written or
+   read as text or binary MIR. */
+extern MIR_insn_t MIR_new_mark_insn (MIR_context_t ctx, uint64_t id);
+extern int MIR_mark_insn_p (MIR_insn_t insn);
 
 extern const char *MIR_insn_name (MIR_context_t ctx, MIR_insn_code_t code);
 extern size_t MIR_insn_nops (MIR_context_t ctx, MIR_insn_t insn);

@@ -2952,6 +2952,7 @@ static void transform_addrs (gen_ctx_t gen_ctx) {
           print_bb_insn (gen_ctx, insn->data, TRUE);
         });
         ssa_delete_insn (gen_ctx, insn);
+      } else if (MIR_mark_insn_p (insn)) { /* no vars */
       } else if (insn->code == MIR_USE) {
         int change_p = FALSE;
         /* we keep conventional SSA -- do nothing */
@@ -9754,6 +9755,8 @@ void MIR_gen_init (MIR_context_t ctx) {
   gen_ctx->code_hook_data = NULL;
   gen_ctx->code_frame.calls = NULL;
   gen_ctx->code_frame.ncalls = gen_ctx->code_frame.calls_cap = 0;
+  gen_ctx->code_frame.marks = NULL;
+  gen_ctx->code_frame.nmarks = gen_ctx->code_frame.marks_cap = 0;
   optimize_level = 2;
   gen_ctx->target_ctx = NULL;
   gen_ctx->data_flow_ctx = NULL;
@@ -9820,6 +9823,7 @@ void MIR_gen_finish (MIR_context_t ctx) {
     exit (1);
   }
   free (gen_ctx->code_frame.calls);
+  free (gen_ctx->code_frame.marks);
   finish_data_flow (gen_ctx);
   finish_ssa (gen_ctx);
   finish_gvn (gen_ctx);
