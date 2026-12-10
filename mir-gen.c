@@ -7383,6 +7383,52 @@ static inline int find_lr_gap (gen_ctx_t gen_ctx, int hreg, int point, lr_gap_t 
   return HTAB_DO (lr_gap_t, lr_gap_tab, el, HTAB_FIND, *tab_el);
 }
 
+/* The set bit of the gap bitmap nearest to POINT: the greatest <= POINT (PREV_P) or the least
+   >= POINT, not beyond BOUND; -1 if there is none.  A word of the bitmap at a time: a long
+   function has many points, and find_lr_gaps searches them for every live range it splits. */
+static int nearest_lr_gap_bit (gen_ctx_t gen_ctx, int hreg, int point, int bound, int prev_p) {
+  bitmap_t bm = lr_gap_bitmaps[hreg];
+  if (bm == NULL || point < 0) return -1;
+  size_t len = VARR_LENGTH (bitmap_el_t, bm), nw = (size_t) point / BITMAP_WORD_BITS;
+  bitmap_el_t *addr = VARR_ADDR (bitmap_el_t, bm), w;
+  int sh = point % BITMAP_WORD_BITS;
+  if (prev_p) {
+    if (nw >= len) {
+      if (len == 0) return -1;
+      nw = len - 1;
+      sh = BITMAP_WORD_BITS - 1;
+    }
+    for (w = addr[nw] & (sh == BITMAP_WORD_BITS - 1 ? ~(bitmap_el_t) 0
+                                                     : ((bitmap_el_t) 1 << (sh + 1)) - 1);
+         ; w = addr[--nw]) {
+      if (w != 0) {
+        int p = (int) (nw * BITMAP_WORD_BITS) + BITMAP_WORD_BITS - 1 - __builtin_clzll (w);
+        return p >= bound ? p : -1;
+      }
+      if (nw == 0 || (int) (nw * BITMAP_WORD_BITS) <= bound) return -1;
+    }
+  }
+  if (nw >= len) return -1;
+  for (w = addr[nw] & (~(bitmap_el_t) 0 << sh);; w = addr[nw]) {
+    if (w != 0) {
+      int p = (int) (nw * BITMAP_WORD_BITS) + __builtin_ctzll (w);
+      return p <= bound ? p : -1;
+    }
+    if (++nw >= len || (int) (nw * BITMAP_WORD_BITS) > bound) return -1;
+  }
+}
+
+/* The gap nearest to POINT (as nearest_lr_gap_bit) in TAB_EL, and its point; -1 if none.  A bit
+   can be set where the table has no gap: the bitmap only filters the points to look up. */
+static int nearest_lr_gap (gen_ctx_t gen_ctx, int hreg, int point, int bound, int prev_p,
+                           lr_gap_t *tab_el) {
+  for (;;) {
+    point = nearest_lr_gap_bit (gen_ctx, hreg, point, bound, prev_p);
+    if (point < 0 || find_lr_gap (gen_ctx, hreg, point, tab_el)) return point;
+    point += prev_p ? -1 : 1;
+  }
+}
+
 static void init_lr_gap_tab (gen_ctx_t gen_ctx) {
   MIR_alloc_t alloc = gen_alloc (gen_ctx);
   for (int i = 0; i <= MAX_HARD_REG; i++) lr_gap_bitmaps[i] = NULL;
@@ -7505,8 +7551,7 @@ static void find_lr_gaps (gen_ctx_t gen_ctx, live_range_t for_lr, MIR_reg_t hreg
       last_lr_gap = VARR_LAST (lr_gap_t, lr_gaps);
     }
     *spill_cost = 0;
-    for (j = for_lr->start; j >= 0; j--)
-      if (find_lr_gap (gen_ctx, curr_hreg, j, &lr_gap)) break;
+    j = nearest_lr_gap (gen_ctx, curr_hreg, for_lr->start, 0, TRUE, &lr_gap);
     cont = for_lr->start + 1;
     if (j >= 0 && lr_gap.lr->finish >= for_lr->start) { /* found the leftmost interesecting */
       cont = lr_gap.lr->finish + 1;
@@ -7517,7 +7562,7 @@ static void find_lr_gaps (gen_ctx_t gen_ctx, live_range_t for_lr, MIR_reg_t hreg
       }
     }
     for (j = cont; j <= for_lr->finish; j++) {
-      if (!find_lr_gap (gen_ctx, curr_hreg, j, &lr_gap)) continue;
+      if ((j = nearest_lr_gap (gen_ctx, curr_hreg, j, for_lr->finish, FALSE, &lr_gap)) < 0) break;
       if (last_lr_gap.lr != lr_gap.lr) {
         VARR_PUSH (lr_gap_t, lr_gaps, lr_gap);
         *spill_cost += gap_lr_spill_cost (gen_ctx, lr_gap.lr);
