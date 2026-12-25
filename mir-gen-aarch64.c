@@ -115,6 +115,49 @@ static MIR_reg_t get_arg_reg (MIR_type_t arg_type, size_t *int_arg_num, size_t *
   return arg_reg;
 }
 
+/* The size, and the alignment, of a scalar argument on the stack: a multiple of 8 bytes; for Apple a named argument
+   takes its type's size (an address of a block or 64-bit integer: 8), a variadic one 8 bytes.  */
+static size_t stack_arg_size (MIR_type_t type, int named_p) {
+  if (type == MIR_T_LD && __SIZEOF_LONG_DOUBLE__ == 16) return 16;
+#if defined(__APPLE__)
+  if (named_p) {
+    switch (type) {
+    case MIR_T_I8:
+    case MIR_T_U8: return 1;
+    case MIR_T_I16:
+    case MIR_T_U16: return 2;
+    case MIR_T_I32:
+    case MIR_T_U32:
+    case MIR_T_F: return 4;
+    default: break;
+    }
+  }
+#endif
+  return 8;
+}
+
+/* The type a scalar argument on the stack is stored and loaded with.  */
+static MIR_type_t stack_arg_mem_type (MIR_type_t type, int named_p) {
+  if (type == MIR_T_F || type == MIR_T_D || type == MIR_T_LD) return type;
+  return stack_arg_size (type, named_p) < 8 ? type : MIR_T_I64;
+}
+
+/* The place on the stack of an HFA: its size there, and *OFFSET aligned for it.  Apple: its members' own size and
+   alignment, if it is a named argument.  */
+static size_t stack_hfa_place (MIR_type_t type, size_t size, int named_p, size_t *offset) {
+  size_t el_size = target_hfa_el_size (type), align = el_size == 16 ? 16 : 8;
+#if defined(__APPLE__)
+  if (named_p) {
+    *offset = (*offset + el_size - 1) / el_size * el_size;
+    return size;
+  }
+#endif
+  *offset = (*offset + align - 1) / align * align;
+  return target_hfa_stack_size (type, size);
+}
+
+static size_t round_up (size_t v, size_t to) { return (v + to - 1) / to * to; }
+
 static void mir_blk_mov (uint64_t *to, uint64_t *from, uint64_t nwords) {
   for (; nwords > 0; nwords--) *to++ = *from++;
 }
@@ -284,31 +327,37 @@ static void machinize_call (gen_ctx_t gen_ctx, MIR_insn_t call_insn) {
     gen_assert (!MIR_all_blk_type_p (type) || call_insn->ops[i].mode == MIR_OP_VAR_MEM);
     if (type == MIR_T_RBLK && i == start) continue; /* hidden arg */
 #if defined(__APPLE__)                              /* all varargs are passed on stack */
-    if (i - start == nargs) int_arg_num = fp_arg_num = 8;
+    if (i - start == nargs) {
+      int_arg_num = fp_arg_num = 8;
+      blk_offset = round_up (blk_offset, 8);
+    }
 #endif
     if ((hfa_n = target_hfa_members (type, call_insn->ops[i].u.var_mem.disp)) != 0) {
       if (fp_arg_num + hfa_n <= 8) {
         fp_arg_num += hfa_n;
       } else { /* on the stack in memory layout: */
         fp_arg_num = 8;
-        if (target_hfa_el_size (type) == 16) blk_offset = (blk_offset + 15) / 16 * 16;
-        blk_offset += target_hfa_stack_size (type, call_insn->ops[i].u.var_mem.disp);
+        size_t hfa_size = stack_hfa_place (type, call_insn->ops[i].u.var_mem.disp,
+                                           (size_t) (i - start) < nargs, &blk_offset);
+        blk_offset += hfa_size;
       }
     } else if (MIR_blk_type_p (type)
                && (qwords = (call_insn->ops[i].u.var_mem.disp + 7) / 8) <= 2) {
-      if (int_arg_num + qwords > 8) blk_offset += qwords * 8;
+      if (int_arg_num + qwords > 8) blk_offset = round_up (blk_offset, 8) + qwords * 8;
       int_arg_num += qwords;
     } else if (get_arg_reg (type, &int_arg_num, &fp_arg_num, &new_insn_code) == MIR_NON_VAR) {
-      if (type == MIR_T_LD && __SIZEOF_LONG_DOUBLE__ == 16 && blk_offset % 16 != 0)
-        blk_offset = (blk_offset + 15) / 16 * 16;
-      blk_offset += type == MIR_T_LD && __SIZEOF_LONG_DOUBLE__ == 16 ? 16 : 8;
+      size_t arg_size = stack_arg_size (type, i - start < nargs);
+      blk_offset = round_up (blk_offset, arg_size) + arg_size;
     }
   }
   blk_offset = (blk_offset + 15) / 16 * 16;
   int_arg_num = fp_arg_num = 0;
   for (size_t i = start; i < nops; i++) {
 #if defined(__APPLE__) /* all varargs are passed on stack */
-    if (i - start == nargs) int_arg_num = fp_arg_num = 8;
+    if (i - start == nargs) {
+      int_arg_num = fp_arg_num = 8;
+      mem_size = round_up (mem_size, 8);
+    }
 #endif
     arg_op = call_insn->ops[i];
     gen_assert (arg_op.mode == MIR_OP_VAR
@@ -354,12 +403,25 @@ static void machinize_call (gen_ctx_t gen_ctx, MIR_insn_t call_insn) {
         }
         call_insn->ops[i].u.var_mem.base = MIR_NON_VAR; /* not used anymore */
       } else { /* give up the FP arg regs and copy it to the stack in memory layout: */
-        size_t stack_size = target_hfa_stack_size (type, arg_op.u.var_mem.disp);
+        size_t stack_size
+          = stack_hfa_place (type, arg_op.u.var_mem.disp, i - start < nargs, &mem_size);
 
         fp_arg_num = 8;
-        if (el_size == 16) mem_size = (mem_size + 15) / 16 * 16;
-        gen_blk_mov (gen_ctx, call_insn, mem_size, SP_HARD_REG, 0, arg_op.u.var_mem.base,
-                     stack_size / 8, int_arg_num);
+        if (stack_size % 8 == 0 && mem_size % 8 == 0) {
+          gen_blk_mov (gen_ctx, call_insn, mem_size, SP_HARD_REG, 0, arg_op.u.var_mem.base,
+                       stack_size / 8, int_arg_num);
+        } else { /* Apple, floats: nothing beyond the members is written */
+          for (size_t n = 0; n < hfa_n; n++) {
+            temp_op = _MIR_new_var_op (ctx, gen_new_temp_reg (gen_ctx, MIR_T_F, func));
+            gen_mov (gen_ctx, call_insn, MIR_FMOV, temp_op,
+                     _MIR_new_var_mem_op (ctx, MIR_T_F, n * el_size, arg_op.u.var_mem.base,
+                                          MIR_NON_VAR, 1));
+            gen_mov (gen_ctx, call_insn, MIR_FMOV,
+                     _MIR_new_var_mem_op (ctx, MIR_T_F, mem_size + n * el_size, SP_HARD_REG,
+                                          MIR_NON_VAR, 1),
+                     temp_op);
+          }
+        }
         call_insn->ops[i]
           = _MIR_new_var_mem_op (ctx, MIR_T_UNDEF,
                                  mem_size, /* we don't care about valid mem disp here */
@@ -389,6 +451,7 @@ static void machinize_call (gen_ctx_t gen_ctx, MIR_insn_t call_insn) {
             gen_add_insn_before (gen_ctx, call_insn, new_insn);
           }
         } else { /* pass on stack w/o address: */
+          mem_size = round_up (mem_size, 8);
           gen_blk_mov (gen_ctx, call_insn, mem_size, SP_HARD_REG, 0, arg_op.u.var_mem.base, qwords,
                        int_arg_num);
           call_insn->ops[i]
@@ -437,9 +500,9 @@ static void machinize_call (gen_ctx_t gen_ctx, MIR_insn_t call_insn) {
       gen_add_insn_before (gen_ctx, call_insn, new_insn);
       call_insn->ops[i] = arg_reg_op;
     } else { /* put arguments on the stack */
-      if (type == MIR_T_LD && __SIZEOF_LONG_DOUBLE__ == 16 && mem_size % 16 != 0)
-        mem_size = (mem_size + 15) / 16 * 16;
-      mem_type = type == MIR_T_F || type == MIR_T_D || type == MIR_T_LD ? type : MIR_T_I64;
+      size_t arg_size = stack_arg_size (type, i - start < nargs);
+      mem_size = round_up (mem_size, arg_size);
+      mem_type = stack_arg_mem_type (type, i - start < nargs);
       new_insn_code = (type == MIR_T_F    ? MIR_FMOV
                        : type == MIR_T_D  ? MIR_DMOV
                        : type == MIR_T_LD ? MIR_LDMOV
@@ -461,7 +524,7 @@ static void machinize_call (gen_ctx_t gen_ctx, MIR_insn_t call_insn) {
       next_insn = DLIST_NEXT (MIR_insn_t, new_insn);
       create_new_bb_insns (gen_ctx, prev_insn, next_insn, call_insn);
       call_insn->ops[i] = mem_op;
-      mem_size += type == MIR_T_LD && __SIZEOF_LONG_DOUBLE__ == 16 ? 16 : 8;
+      mem_size += arg_size;
       if (ext_insn != NULL) gen_add_insn_after (gen_ctx, curr_prev_call_insn, ext_insn);
       curr_prev_call_insn = new_insn;
     }
@@ -846,13 +909,13 @@ static void target_machinize (gen_ctx_t gen_ctx) {
           gen_mov (gen_ctx, anchor, MIR_MOV, _MIR_new_var_op (ctx, R8_HARD_REG),
                    _MIR_new_var_mem_op (ctx, MIR_T_I64, 16, FP_HARD_REG, MIR_NON_VAR, 1));
         }
-        if (el_size == 16) mem_size = (mem_size + 15) / 16 * 16;
+        size_t stack_size = stack_hfa_place (type, var.size, TRUE, &mem_size);
         gen_add_insn_before (gen_ctx, anchor,
                              MIR_new_insn (ctx, MIR_ADD,
                                            _MIR_new_var_op (ctx, i + MAX_HARD_REG + 1),
                                            _MIR_new_var_op (ctx, R8_HARD_REG),
                                            MIR_new_int_op (ctx, mem_size)));
-        mem_size += target_hfa_stack_size (type, var.size);
+        mem_size += stack_size;
       }
       continue;
     } else if (MIR_blk_type_p (type) && (qwords = (var.size + 7) / 8) <= 2) {
@@ -876,6 +939,7 @@ static void target_machinize (gen_ctx_t gen_ctx) {
           gen_mov (gen_ctx, anchor, MIR_MOV, _MIR_new_var_op (ctx, R8_HARD_REG),
                    _MIR_new_var_mem_op (ctx, MIR_T_I64, 16, FP_HARD_REG, MIR_NON_VAR, 1));
         }
+        mem_size = round_up (mem_size, 8);
         gen_add_insn_before (gen_ctx, anchor,
                              MIR_new_insn (ctx, MIR_ADD,
                                            _MIR_new_var_op (ctx, i + MAX_HARD_REG + 1),
@@ -898,15 +962,16 @@ static void target_machinize (gen_ctx_t gen_ctx) {
         gen_mov (gen_ctx, anchor, MIR_MOV, _MIR_new_var_op (ctx, R8_HARD_REG),
                  _MIR_new_var_mem_op (ctx, MIR_T_I64, 16, FP_HARD_REG, MIR_NON_VAR, 1));
       }
-      mem_type = type == MIR_T_F || type == MIR_T_D || type == MIR_T_LD ? type : MIR_T_I64;
-      if (type == MIR_T_LD) mem_size = (mem_size + 15) / 16 * 16;
+      size_t arg_size = stack_arg_size (type, TRUE);
+      mem_type = stack_arg_mem_type (type, TRUE);
+      mem_size = round_up (mem_size, arg_size);
       new_insn_code = (type == MIR_T_F    ? MIR_FMOV
                        : type == MIR_T_D  ? MIR_DMOV
                        : type == MIR_T_LD ? MIR_LDMOV
                                           : MIR_MOV);
       mem_op = new_hard_reg_mem_op (gen_ctx, anchor, mem_type, mem_size, R8_HARD_REG);
       gen_mov (gen_ctx, anchor, new_insn_code, _MIR_new_var_op (ctx, i + MAX_HARD_REG + 1), mem_op);
-      mem_size += type == MIR_T_LD ? 16 : 8;
+      mem_size += arg_size;
     }
   }
   alloca_p = FALSE;
@@ -1007,6 +1072,10 @@ static void target_machinize (gen_ctx_t gen_ctx) {
       gen_mov (gen_ctx, insn, MIR_MOV, prev_sp_op,
                _MIR_new_var_mem_op (ctx, MIR_T_I64, 16, FP_HARD_REG, MIR_NON_VAR, 1));
 #if defined(__APPLE__)
+      /* the variadic arguments are after the named ones on the stack */
+      new_insn = MIR_new_insn (ctx, MIR_ADD, prev_sp_op, prev_sp_op,
+                               MIR_new_int_op (ctx, round_up (mem_size, 8)));
+      gen_add_insn_before (gen_ctx, insn, new_insn);
       gen_mov (gen_ctx, insn, MIR_MOV,
                _MIR_new_var_mem_op (ctx, MIR_T_I64, 0, va_reg, MIR_NON_VAR, 1), prev_sp_op);
 #else
